@@ -161,10 +161,16 @@
   '(or function symbol))
 
 (defstruct (parse-stream (:constructor parse-stream (stream))
+                         (:constructor string-parse-stream (string index end))
                          (:conc-name pstream-)
                          (:copier nil)
                          (:predicate nil))
   (stream nil :read-only t)
+  ;; When parsing a string, STRING is read directly from INDEX to END
+  ;; instead of going through a stream.
+  (string nil :type (or null simple-string) :read-only t)
+  (index 0 :type fixnum)
+  (end 0 :type fixnum :read-only t)
   (line 1)
   (column 0))
 
@@ -173,7 +179,9 @@
   (with-accessors ((stream pstream-stream)
                    (line pstream-line)
                    (column pstream-column)) pstream
-    (list (file-position stream)
+    (list (if (pstream-string pstream)
+              (pstream-index pstream)
+              (file-position stream))
           line
           column)))
 
@@ -183,7 +191,9 @@
                    (line pstream-line)
                    (column pstream-column)) pstream
     (destructuring-bind (position line* column*) snapshot
-      (file-position stream position)
+      (if (pstream-string pstream)
+          (setf (pstream-index pstream) position)
+          (file-position stream position))
       (setf line line*
             column column*)))
   pstream)
@@ -201,10 +211,20 @@
 (declaim (inline peek consume))
 
 (defun peek (pstream)
-  (peek-char nil (pstream-stream pstream) nil))
+  (let ((string (pstream-string pstream)))
+    (if string
+        (let ((index (pstream-index pstream)))
+          (when (< index (pstream-end pstream))
+            (schar string index)))
+        (peek-char nil (pstream-stream pstream) nil))))
 
 (defun consume (pstream)
-  (advance-pstream pstream (read-char (pstream-stream pstream))))
+  (let ((string (pstream-string pstream)))
+    (advance-pstream pstream
+                     (if string
+                         (prog1 (schar string (pstream-index pstream))
+                           (incf (pstream-index pstream)))
+                         (read-char (pstream-stream pstream))))))
 
 (defmacro let@ ((&rest bindings) &body body)
   "Anaphoric self-callable LET."
@@ -215,21 +235,54 @@
 
 
 
+;; Parser protocol
+
+;; A parser is a function of one argument, the parse stream. It returns
+;; three values: its result (or, on failure, what it expected), a status,
+;; and on failure a return trace. Bit 0 of the status is set when input
+;; was consumed and bit 1 when the parser failed.
+
+(defconstant +eok+ 0 "Status of a parser that succeeded without consuming input.")
+(defconstant +cok+ 1 "Status of a parser that succeeded after consuming input.")
+(defconstant +efail+ 2 "Status of a parser that failed without consuming input.")
+(defconstant +cfail+ 3 "Status of a parser that failed after consuming input.")
+
+(deftype status () '(integer 0 3))
+
+(declaim (inline succeededp consumed))
+
+(defun succeededp (status)
+  (declare (type status status))
+  (< status +efail+))
+
+(defun consumed (status)
+  "Return STATUS marked as having consumed input."
+  (declare (type status status))
+  (logior status +cok+))
+
+(defmacro with-parse ((value status &optional (trace (gensym "TRACE")))
+                      (parser pstream) &body body)
+  "Run PARSER on PSTREAM and evaluate BODY with its three results bound."
+  `(multiple-value-bind (,value ,status ,trace) (funcall ,parser ,pstream)
+     (declare (type status ,status)
+              (ignorable ,value ,trace))
+     ,@body))
+
 ;; Primary parsers
 
 (defun ok (value)
   "Return a parser that consumes nothing and returns the given value."
-  (lambda (pstream eok cok efail cfail)
-    (declare (type function eok)
-             (ignore cok efail cfail))
-    (funcall eok pstream value)))
+  (lambda (pstream)
+    (declare (ignore pstream))
+    (values value +eok+ nil)))
+
 
 (defun fail (expected &optional trace)
   "Return a parser that consumes nothing and fails, reporting the expected value."
-  (lambda (pstream eok cok efail cfail)
-    (declare (type function efail)
-             (ignore eok cok cfail))
-    (funcall efail pstream expected trace)))
+  (lambda (pstream)
+    (declare (ignore pstream))
+    (values expected +efail+ trace)))
+
 
 (declaim (inline char-if))
 (defun char-if (predicate &optional message)
@@ -239,14 +292,14 @@
   (unless message
     (setf message (format nil "Satisfies ~S" predicate)))
 
-  (lambda (pstream eok cok efail cfail)
-    (declare (type parse-stream pstream)
-             (type function cok efail)
-             (ignore eok cfail))
+  (lambda (pstream)
+    (declare (type parse-stream pstream))
     (let ((actual (peek pstream)))
-      (if (and actual (funcall predicate actual))
-          (funcall cok (consume pstream) actual)
-          (funcall efail pstream message ())))))
+      (cond ((and actual (funcall predicate actual))
+             (consume pstream)
+             (values actual +cok+ nil))
+            (t (values message +efail+ nil))))))
+
 (declaim (notinline char-if))
 
 (defun char-of (char &optional message)
@@ -282,29 +335,33 @@ This parser may have consumed input on a failure."
     (setf message (format nil "~S" string)))
 
   (let ((length (length string)))
-    (lambda (pstream eok cok efail cfail)
-      (declare (type parse-stream pstream)
-               (type function cok efail cfail)
-               (ignore eok))
+    (lambda (pstream)
+      (declare (type parse-stream pstream))
       (let* ((actual (make-string length))
-             (nread (read-sequence actual (pstream-stream pstream))))
+             (nread (let ((input (pstream-string pstream)))
+                      (if input
+                          (let* ((start (pstream-index pstream))
+                                 (end (min (pstream-end pstream) (+ start length))))
+                            (replace actual input :start2 start :end2 end)
+                            (setf (pstream-index pstream) end)
+                            (- end start))
+                          (read-sequence actual (pstream-stream pstream))))))
         (cond
           ((< nread length)
-           (funcall (if (zerop nread) efail cfail)
-                    pstream message ()))
+           (values message (if (zerop nread) +efail+ +cfail+) nil))
           ((string= string actual)
-           (funcall cok pstream actual))
-          (t (funcall cfail pstream message ())))))))
+           (values actual +cok+ nil))
+          (t (values message +cfail+ nil)))))))
+
 
 (defun eof (&optional value)
   "Return a parser that consumes nothing and returns the given value (or nil) if the input stream is exhausted."
-  (lambda (pstream eok cok efail cfail)
-    (declare (type parse-stream pstream)
-             (type function eok efail)
-             (ignore cok cfail))
+  (lambda (pstream)
+    (declare (type parse-stream pstream))
     (if (peek pstream)
-        (funcall efail pstream "EOF" ())
-        (funcall eok pstream value))))
+        (values "EOF" +efail+ nil)
+        (values value +eok+ nil))))
+
 
 ;; Parser combinators
 
@@ -312,89 +369,131 @@ This parser may have consumed input on a failure."
   "Return a new parser that applies the given function to the parser's result, and then runs the parser the function returns.
 This function forms the basis of stringing multiple parsers together."
   (check-type function function-designator)
-  (lambda (pstream eok cok efail cfail)
-    (funcall parser pstream
-             ;; eok
-             (lambda (pstream* value)
-               (funcall (funcall function value)
-                        pstream* eok cok efail cfail))
-             ;; cok
-             (lambda (pstream* value)
-               (funcall (funcall function value)
-                        pstream* cok cok cfail cfail))
-             ;; efail
-             efail
-             ;; cfail
-             cfail)))
+  (lambda (pstream)
+    (with-parse (value status trace) (parser pstream)
+      (cond ((= status +eok+)
+             (funcall (funcall function value) pstream))
+            ((= status +cok+)
+             (with-parse (value* status* trace*) ((funcall function value) pstream)
+               (values value* (consumed status*) trace*)))
+            (t (values value status trace))))))
+
 
 (defmacro let! ((&rest bindings) &body body)
   "Return ap arser that runs all given parsers, binds them all to their variables, evaluates the body, and then runs the parser the body returns."
-  (reduce (lambda (binding body)
-            (let ((name (first binding))
-                  (value (second binding)))
-              `(flatmap (lambda (,name) ,body)
-                        ,value)))
-          bindings
-          :from-end t
-          :initial-value `(progn ,@body)))
+  (if (null bindings)
+      `(progn ,@body)
+      (let ((first (gensym "PARSER"))
+            (pstream (gensym "PSTREAM"))
+            (consumed (gensym "CONSUMED"))
+            (block (gensym "LET!")))
+        ;; The first parser is built once, like FLATMAP's; the later ones and
+        ;; the body are evaluated on every run, in the scope of the earlier
+        ;; bindings. A body of just (OK form) returns its value directly.
+        `(let ((,first ,(second (first bindings))))
+           (lambda (,pstream)
+             (let ((,consumed +eok+))
+               (declare (type status ,consumed))
+               (block ,block
+                 ,(reduce
+                   (lambda (binding inner)
+                     (destructuring-bind (name parser-form) binding
+                       (let ((status (gensym "STATUS"))
+                             (trace (gensym "TRACE")))
+                         `(multiple-value-bind (,name ,status ,trace)
+                              (funcall ,(if (eq binding (first bindings)) first parser-form)
+                                       ,pstream)
+                            (declare (type status ,status))
+                            (unless (succeededp ,status)
+                              (return-from ,block
+                                (values ,name (logior ,status ,consumed) ,trace)))
+                            (setf ,consumed (logior ,consumed ,status))
+                            ,inner))))
+                   bindings
+                   :from-end t
+                   :initial-value
+                   (if (and (null (cdr body))
+                            (consp (first body))
+                            (eq (first (first body)) 'ok)
+                            (= (length (first body)) 2))
+                       `(values ,(second (first body)) ,consumed nil)
+                       (let ((value (gensym "VALUE"))
+                             (status (gensym "STATUS"))
+                             (trace (gensym "TRACE")))
+                         `(with-parse (,value ,status ,trace) ((progn ,@body) ,pstream)
+                            (values ,value (logior ,status ,consumed) ,trace))))))))))))
+
 
 (defun handle (parser handler)
   "Return a new parser that, on failure, applies the handler function to the parser's expected value and parse trace (as a list), and then runs the parser the handler returns.
 HANDLE does not handle partial-parse failures, which can be recovered from via HANDLE-REWIND."
   (check-type handler function-designator)
-  (lambda (pstream eok cok efail cfail)
-    (funcall parser pstream
-             ;; eok
-             eok
-             ;; cok
-             cok
-             ;; efail
-             (lambda (pstream* expected trace)
-               (funcall (funcall handler expected trace)
-                        pstream* eok cok efail cfail))
-             ;; cfail
-             cfail)))
+  (lambda (pstream)
+    (with-parse (value status trace) (parser pstream)
+      (if (= status +efail+)
+          (funcall (funcall handler value trace) pstream)
+          (values value status trace)))))
+
 
 (defun handle-rewind (parser handler)
   "Return a new parser that saves the stream's current position and, on failure, rewinds the stream, applies the handler function to the parser's expected value and parse trace (as a list), and then runs the parser the handler returns.
 HANDLE-REWIND only works when the parser is given a seekable stream."
   (check-type handler function-designator)
-  (lambda (pstream eok cok efail cfail)
+  (lambda (pstream)
     (let ((snapshot (save pstream)))
-      (funcall parser pstream
-               ;; eok
-               eok
-               ;; cok
-               cok
-               ;; efail
-               (lambda (pstream* expected trace)
-                 (funcall (funcall handler expected trace)
-                          pstream* eok cok efail cfail))
-               ;; cfail
-               (lambda (pstream* expected trace)
-                 (funcall (funcall handler expected trace)
-                          (rewind pstream* snapshot) eok cok efail cfail))))))
+      (with-parse (value status trace) (parser pstream)
+        (cond ((= status +efail+)
+               (funcall (funcall handler value trace) pstream))
+              ((= status +cfail+)
+               (funcall (funcall handler value trace) (rewind pstream snapshot)))
+              (t (values value status trace)))))))
+
 
 (defun try! (parser)
   "Return a new parser that saves the stream's current position and, on failure, rewinds the stream before passing the failure down.
 TRY! only works when the parser is given a seekable stream."
-  (handle-rewind parser #'fail))
+  (lambda (pstream)
+    (let ((snapshot (save pstream)))
+      (with-parse (value status trace) (parser pstream)
+        (cond ((= status +cfail+)
+               (rewind pstream snapshot)
+               (values value +efail+ trace))
+              (t (values value status trace)))))))
+
 
 (defun progn! (&rest parsers)
   "Return a parser that strings together all given parsers and returns the last parser's result."
-  (reduce (lambda (parser next)
-            (flatmap (constantly next) parser))
-          parsers
-          :from-end t))
+  (if (null (rest parsers))
+      (first parsers)
+      (let ((parsers (coerce parsers 'simple-vector)))
+        (lambda (pstream)
+          (block run
+          (let ((consumed +eok+)
+                (result nil))
+            (declare (type status consumed))
+            (loop for parser across parsers
+                  do (with-parse (value status trace) (parser pstream)
+                       (unless (succeededp status)
+                         (return-from run (values value (logior status consumed) trace)))
+                       (setf consumed (logior consumed status)
+                             result value)))
+            (values result consumed nil)))))))
+
 
 (defun prog1! (first &rest parsers)
   "Return a parser that strings together all given parsers and returns the first parser's result."
   (if parsers
-      (flatmap (lambda (value)
-                 (flatmap (constantly (ok value))
-                          (apply #'progn! parsers)))
-               first)
+      (let ((rest (apply #'progn! parsers)))
+        (lambda (pstream)
+          (with-parse (value status trace) (first pstream)
+            (if (succeededp status)
+                (with-parse (value* status* trace*) (rest pstream)
+                  (if (succeededp status*)
+                      (values value (logior status status*) nil)
+                      (values value* (logior status status*) trace*)))
+                (values value status trace)))))
       first))
+
 
 (defun prog2! (first second &rest parsers)
   "Return a parser that strings together all given parsers and returns the second parser's result."
@@ -405,29 +504,17 @@ TRY! only works when the parser is given a seekable stream."
 
 (defun or! (&rest parsers)
   "Return a parser that tries each given parser in order (until a partial-parse failure) and returns the result of the first successful parse."
-  (flet ((handle* (parser next)
-           (lambda (pstream eok cok efail cfail)
-             (funcall parser pstream
-                      eok cok
-                      ;; efail
-                      (lambda (pstream* expected trace)
-                        (declare (ignore trace))
-                        (funcall next pstream*
-                                 eok cok
-                                 ;; efail
-                                 (lambda (pstream** expected2 trace)
-                                   (funcall efail pstream**
-                                            (cons expected expected2)
-                                            trace))
-                                 cfail))
-                      ;; cfail
-                      cfail))))
-    (reduce #'handle*
-            parsers
-            :from-end t
-            :initial-value (lambda (pstream eok cok efail cfail)
-                             (declare (ignore eok cok cfail))
-                             (funcall efail pstream () ())))))
+  (let ((parsers (coerce parsers 'simple-vector)))
+    (lambda (pstream)
+      (block run
+      (let ((expected '()))
+        (loop for parser across parsers
+              do (with-parse (value status trace) (parser pstream)
+                   (if (= status +efail+)
+                       (push value expected)
+                       (return-from run (values value status trace)))))
+        (values (nreverse expected) +efail+ nil))))))
+
 
 (defun choice (parsers)
   "Return a parser that tries each parser in the list of `parsers` in order."
@@ -442,26 +529,37 @@ TRY! only works when the parser is given a seekable stream."
 
 (defun collect (parser)
   "Return a parser that runs the given parser until failure, and collects all results into a list."
-  (let@ ((items ()))
-    (handle
-      (let! ((item parser))
-        (@ (cons item items)))
-      (lambda (expected trace)
-        (declare (ignore expected trace))
-        (ok (nreverse items))))))
+  (lambda (pstream)
+    (let ((items '())
+          (consumed +eok+))
+      (declare (type status consumed))
+      (loop
+        (with-parse (value status trace) (parser pstream)
+          (cond ((succeededp status)
+                 (push value items)
+                 (setf consumed (logior consumed status)))
+                ((= status +efail+)
+                 (return (values (nreverse items) consumed nil)))
+                (t (return (values value status trace)))))))))
+
 
 (defun collect1 (parser)
   "Return a parser that runs the given parser once, keeps parsing until failure, and then collects all results into a list."
-  (let@ ((items ())
-         (parsed nil))
-    (handle
-      (let! ((item parser))
-        (@ (cons item items)
-           t))
-      (lambda (expected trace)
-        (if parsed
-            (ok (nreverse items))
-            (fail expected trace))))))
+  (lambda (pstream)
+    (let ((items '())
+          (parsed nil)
+          (consumed +eok+))
+      (declare (type status consumed))
+      (loop
+        (with-parse (value status trace) (parser pstream)
+          (cond ((succeededp status)
+                 (push value items)
+                 (setf parsed t
+                       consumed (logior consumed status)))
+                ((and (= status +efail+) parsed)
+                 (return (values (nreverse items) consumed nil)))
+                (t (return (values value (logior status consumed) trace)))))))))
+
 
 (defun many (parser)
   "Parses zero or more occurrences of PARSER. Alias for COLLECT."
@@ -499,48 +597,73 @@ TRY! only works when the parser is given a seekable stream."
   "Parse N occurrences of PARSER and return a list of the results."
   (if (<= n 0)
       (ok '())
-      (let! ((x parser)
-             (xs (parse-count (1- n) parser)))
-        (ok (cons x xs)))))
+      (lambda (pstream)
+        (let ((items '())
+              (consumed +eok+))
+          (declare (type status consumed))
+          (dotimes (i n (values (nreverse items) consumed nil))
+            (with-parse (value status trace) (parser pstream)
+              (unless (succeededp status)
+                (return (values value (logior status consumed) trace)))
+              (push value items)
+              (setf consumed (logior consumed status))))))))
+
 
 (defun many-till (parser end)
   "Return a parser that applies `parser` zero or more times until `end` succeeds.
 Returns a list of the results from `parser`."
-  (labels ((many-till-p ()
-             (or! (let! ((_ (try! end))) (ok '())) ; If 'end' succeeds, return empty list
-                  (let! ((x parser)
-                         (xs (many-till-p))) ; If 'parser' succeeds, recurse
-                    (ok (cons x xs))))))
-    (many-till-p)))
+  (let ((end (try! end)))
+    (lambda (pstream)
+      (let ((items '())
+            (consumed +eok+))
+        (declare (type status consumed))
+        (loop
+          (with-parse (end-value end-status) (end pstream)
+            (when (succeededp end-status)
+              (return (values (nreverse items) (logior consumed end-status) nil)))
+            (with-parse (value status trace) (parser pstream)
+              (cond ((succeededp status)
+                     (push value items)
+                     (setf consumed (logior consumed status)))
+                    ((= status +efail+)
+                     (return (values (list end-value value) (logior status consumed) nil)))
+                    (t (return (values value status trace)))))))))))
+
 
 (defun reduce! (function parser &key initial-parser)
   "Return a parser that keeps running until failure, and reduces its results into one value.
 If INITIAL-PARSER is supplied, the parser may succeed without calling FUNCTION by returning INITIAL-PARSER's response."
-  (let! ((initial-value (or initial-parser parser)))
-    (let@ ((result initial-value))
-      (handle
-        (let! ((obj parser))
-          (@ (funcall function result obj)))
-        (lambda (expected trace)
-          (declare (ignore expected trace))
-          (ok result))))))
+  (let ((initial (or initial-parser parser)))
+    (lambda (pstream)
+      (block run
+      (with-parse (result consumed trace) (initial pstream)
+        (unless (succeededp consumed)
+          (return-from run (values result consumed trace)))
+        (loop
+          (with-parse (value status trace) (parser pstream)
+            (cond ((succeededp status)
+                   (setf result (funcall function result value)
+                         consumed (logior consumed status)))
+                  ((= status +efail+)
+                   (return (values result consumed nil)))
+                  (t (return (values value status trace)))))))))))
+
 
 (defun skip (parser)
   "Parse and pretend no input was consumed."
-  (lambda (pstream eok cok efail cfail)
-    (declare (ignore cok cfail))
-    (funcall parser pstream
-             eok eok
-             efail efail)))
+  (lambda (pstream)
+    (with-parse (value status trace) (parser pstream)
+      (values value (logand status 2) trace))))
+
 
 (defun skip-many (parser)
   "Keep parsing until failure and pretend no input was consumed."
-  (let@ ()
-    (handle (flatmap (lambda (value)
-                       (declare (ignore value))
-                       (@))
-                     (skip parser))
-            (constantly (ok nil)))))
+  (lambda (pstream)
+    (loop
+      (with-parse (value status) (parser pstream)
+        (unless (succeededp status)
+          (return (values nil +eok+ nil)))))))
+
 
 (defun optional (parser)
   "Return a parser that tries the given parser, and returns its result on success, or NIL on an empty failure.
@@ -550,44 +673,29 @@ Uses TRY! to ensure backtracking on partial matches."
 (defun lookahead (parser)
   "Return a parser that runs the given parser without consuming any input.
 Requires a seekable stream."
-  (lambda (pstream eok cok efail cfail)
-    (declare (ignore cok cfail))
+  (lambda (pstream)
     (let ((snapshot (save pstream)))
-      (funcall parser pstream
-               (lambda (pstream* value)
-                 (rewind pstream* snapshot)
-                 (funcall eok pstream* value))
-               (lambda (pstream* value)
-                 (rewind pstream* snapshot)
-                 (funcall eok pstream* value))
-               efail
-               (lambda (pstream* expected trace)
-                 (rewind pstream* snapshot)
-                 (funcall efail pstream* expected trace))))))
+      (with-parse (value status trace) (parser pstream)
+        (cond ((succeededp status)
+               (rewind pstream snapshot)
+               (values value +eok+ nil))
+              ((= status +efail+)
+               (values value status trace))
+              (t (rewind pstream snapshot)
+                 (values value +efail+ trace)))))))
+
 
 (defun not-followed-by (parser)
   "Return a parser that succeeds if the given parser fails, and fails if it succeeds.
 This parser never consumes input. Requires a seekable stream."
-  (lambda (pstream eok cok efail cfail)
-    (declare (ignore cok))
+  (lambda (pstream)
     (let ((snapshot (save pstream)))
-      (funcall parser pstream
-               (lambda (pstream* value)
-                 (declare (ignore value))
-                 (rewind pstream* snapshot)
-                 (funcall efail pstream* "something else" ()))
-               (lambda (pstream* value)
-                 (declare (ignore value))
-                 (rewind pstream* snapshot)
-                 (funcall efail pstream* "something else" ()))
-               (lambda (pstream* expected trace)
-                 (declare (ignore expected trace))
-                 (rewind pstream* snapshot)
-                 (funcall eok pstream* nil))
-               (lambda (pstream* expected trace)
-                 (declare (ignore expected trace))
-                 (rewind pstream* snapshot)
-                 (funcall eok pstream* nil))))))
+      (with-parse (value status) (parser pstream)
+        (rewind pstream snapshot)
+        (if (succeededp status)
+            (values "something else" +efail+ nil)
+            (values nil +eok+ nil))))))
+
 
 (defun chainl (p op default)
   "Like chainl1, but returns DEFAULT if p does not parse at all."
@@ -746,22 +854,21 @@ returned by `op` to the values returned by `p`."
   "Return a parser that, on failure without consuming input, replaces the expected message with MESSAGE.
 This is the equivalent of Parsec's <?> operator."
   (check-type message string)
-  (lambda (pstream eok cok efail cfail)
-    (funcall parser pstream
-             eok
-             cok
-             (lambda (pstream* expected trace)
-               (declare (ignore expected))
-               (funcall efail pstream* message trace))
-             cfail)))
+  (lambda (pstream)
+    (with-parse (value status trace) (parser pstream)
+      (if (= status +efail+)
+          (values message +efail+ trace)
+          (values value status trace)))))
+
 
 (defun unexpected (message)
   "Return a parser that always fails with an 'unexpected' message.
 Use this to report what was found rather than what was expected."
   (check-type message string)
-  (lambda (pstream eok cok efail cfail)
-    (declare (ignore eok cok cfail))
-    (funcall efail pstream (format nil "unexpected ~A" message) ())))
+  (lambda (pstream)
+    (declare (ignore pstream))
+    (values (format nil "unexpected ~A" message) +efail+ nil)))
+
 
 ;; Option combinator
 
@@ -798,27 +905,27 @@ Handles both 'a,b,c' and 'a,b,c,' equally."
 
 (defun get-position ()
   "Return a parser that returns the current stream position as a list (position line column)."
-  (lambda (pstream eok cok efail cfail)
-    (declare (ignore cok efail cfail))
-    (funcall eok pstream (save pstream))))
+  (lambda (pstream)
+    (values (save pstream) +eok+ nil)))
+
 
 (defun get-line ()
   "Return a parser that returns the current line number (1-based)."
-  (lambda (pstream eok cok efail cfail)
-    (declare (ignore cok efail cfail))
-    (funcall eok pstream (pstream-line pstream))))
+  (lambda (pstream)
+    (values (pstream-line pstream) +eok+ nil)))
+
 
 (defun get-column ()
   "Return a parser that returns the current column number (0-based)."
-  (lambda (pstream eok cok efail cfail)
-    (declare (ignore cok efail cfail))
-    (funcall eok pstream (pstream-column pstream))))
+  (lambda (pstream)
+    (values (pstream-column pstream) +eok+ nil)))
+
 
 (defun get-input ()
   "Return a parser that returns the underlying stream."
-  (lambda (pstream eok cok efail cfail)
-    (declare (ignore cok efail cfail))
-    (funcall eok pstream (pstream-stream pstream))))
+  (lambda (pstream)
+    (values (pstream-input-stream pstream) +eok+ nil)))
+
 
 ;;; ============================================================
 ;;; Expression parser
@@ -1230,38 +1337,30 @@ Example:
 (defun parser-trace (label)
   "Return a parser that prints the current parse position and remaining input.
 Useful for debugging. This parser always succeeds and consumes no input."
-  (lambda (pstream eok cok efail cfail)
-    (declare (ignore cok efail cfail))
+  (lambda (pstream)
     (format *trace-output* "~&[~A] line ~D, column ~D: next char = ~S~%"
             label
             (pstream-line pstream)
             (pstream-column pstream)
             (peek pstream))
-    (funcall eok pstream nil)))
+    (values nil +eok+ nil)))
+
 
 (defun parser-traced (label parser)
   "Return a parser that traces PARSER's execution.
 Prints when the parser starts and whether it succeeds or fails."
-  (lambda (pstream eok cok efail cfail)
+  (lambda (pstream)
     (format *trace-output* "~&[~A] entering at line ~D, column ~D~%"
             label (pstream-line pstream) (pstream-column pstream))
-    (funcall parser pstream
-             (lambda (pstream* value)
-               (format *trace-output* "~&[~A] succeeded (no consume) with ~S~%"
-                       label value)
-               (funcall eok pstream* value))
-             (lambda (pstream* value)
-               (format *trace-output* "~&[~A] succeeded (consumed) with ~S~%"
-                       label value)
-               (funcall cok pstream* value))
-             (lambda (pstream* expected trace)
-               (format *trace-output* "~&[~A] failed (no consume), expected ~S~%"
-                       label expected)
-               (funcall efail pstream* expected trace))
-             (lambda (pstream* expected trace)
-               (format *trace-output* "~&[~A] failed (consumed), expected ~S~%"
-                       label expected)
-               (funcall cfail pstream* expected trace)))))
+    (with-parse (value status trace) (parser pstream)
+      (format *trace-output*
+              (cond ((= status +eok+) "~&[~A] succeeded (no consume) with ~S~%")
+                    ((= status +cok+) "~&[~A] succeeded (consumed) with ~S~%")
+                    ((= status +efail+) "~&[~A] failed (no consume), expected ~S~%")
+                    (t "~&[~A] failed (consumed), expected ~S~%"))
+              label value)
+      (values value status trace))))
+
 
 ;;; ============================================================
 ;;; Macro for defining named parsers with tracing
@@ -1270,19 +1369,14 @@ Prints when the parser starts and whether it succeeds or fails."
 (defmacro defparser (name () &body (form))
   "Define a parser as a function. It can then be referenced as a function designator."
   `(let ((parser ,form))
-     (defun ,name (pstream eok cok efail cfail)
+     (defun ,name (pstream)
        (let ((line (pstream-line pstream))
              (column (pstream-column pstream)))
-         (funcall parser pstream
-                  eok
-                  cok
-                  (lambda (pstream expected trace)
-                    (funcall efail pstream expected
-                             (cons (list ',name line column) trace)))
-                  (lambda (pstream expected trace)
-                    (funcall cfail pstream expected
-                             (cons (list ',name line column)
-                                   trace))))))))
+         (with-parse (value status trace) (parser pstream)
+           (if (succeededp status)
+               (values value status trace)
+               (values value status (cons (list ',name line column) trace))))))))
+
 
 ;;; ============================================================
 ;;; Top-level evaluation and error handling
@@ -1312,9 +1406,16 @@ Prints when the parser starts and whether it succeeds or fails."
     "If a parser fails to read text, it signals a parser-error, containing a stream,
 its expected value, and a return trace of parsers."))
 
+(defun pstream-input-stream (pstream)
+  "Return PSTREAM's stream, or a stream over the rest of its string."
+  (or (pstream-stream pstream)
+      (make-string-input-stream (pstream-string pstream)
+                                (pstream-index pstream)
+                                (pstream-end pstream))))
+
 (defun signal-failure (pstream expected return-trace)
   "Signal an error depending on the given fail."
-  (with-accessors ((stream pstream-stream)
+  (with-accessors ((stream pstream-input-stream)
                    (line pstream-line)
                    (column pstream-column)) pstream
     (error 'parser-error
@@ -1324,15 +1425,22 @@ its expected value, and a return trace of parsers."))
            :expected expected
            :return-trace return-trace)))
 
-(defun parse (parser stream)
-  "Run a parser through a given stream and raise any failures as a PARSER-ERROR."
+(defun parse (parser stream &key (start 0) end)
+  "Run a parser through a given stream and raise any failures as a PARSER-ERROR.
+STREAM may also be a string, which is read directly from START to END and
+is faster than a string stream; the index where parsing stopped is then
+returned as a second value."
   (check-type parser function-designator)
-  (check-type stream stream)
-  (flet ((take-value (pstream value)
-           (declare (ignore pstream))
-           value))
-    (funcall parser (parse-stream stream)
-             #'take-value
-             #'take-value
-             #'signal-failure
-             #'signal-failure)))
+  (check-type stream (or stream string))
+  (if (streamp stream)
+      (let ((pstream (parse-stream stream)))
+        (with-parse (value status trace) (parser pstream)
+          (if (succeededp status)
+              value
+              (signal-failure pstream value trace))))
+      (let* ((string (coerce stream 'simple-string))
+             (pstream (string-parse-stream string start (or end (length string)))))
+        (with-parse (value status trace) (parser pstream)
+          (if (succeededp status)
+              (values value (pstream-index pstream))
+              (signal-failure pstream value trace))))))
