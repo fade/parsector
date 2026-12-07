@@ -156,6 +156,8 @@ Parse elements in any order. Useful for command-line flags, XML attributes, etc.
 ** DONE Token/Lexer framework (~make-token-parser~, ~language-def~)
 ** DONE Permutation parsing (~permute~, ~perm-req~, ~perm-opt~)
 ** DONE Debugging combinators (~parser-trace~, ~parser-traced~)
+** DONE Direct-style core: parsers return their value, status and trace instead of calling one of four continuations; ~cps-parser~ and ~call-with-continuations~ adapt continuation-style code
+** DONE ~parse~ reads strings directly (~:start~, ~:end~, end index as second value)
 
 ** Test Results
 

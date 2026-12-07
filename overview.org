@@ -3,7 +3,7 @@
 
 * Introduction
 
-Parsector is a monadic parser combinator library for Common Lisp. It uses a continuation-passing style with four continuations per parser (eok, cok, efail, cfail) to distinguish between consumed and empty successes/failures. This enables precise error recovery and informative error messages with line/column tracking.
+Parsector is a monadic parser combinator library for Common Lisp. Each parser is a function of the parse stream that returns its result, a status that distinguishes consumed and empty successes/failures, and a return trace (see [[*Four-Track Failure Model][Four-Track Failure Model]]). This enables precise error recovery and informative error messages with line/column tracking.
 
 All examples below use a helper function for brevity:
 
@@ -17,12 +17,17 @@ All examples below use a helper function for brevity:
 
 ** ~parse~
 
-Runs a parser on a stream and returns its result, or signals a ~parser-error~ condition on failure.
+Runs a parser on a stream or a string and returns its result, or signals a ~parser-error~ condition on failure.
+
+A string is read directly, which is faster than a string stream. ~:start~ and ~:end~ select part of it, and the index where parsing stopped is returned as a second value.
 
 #+BEGIN_SRC common-lisp
 (parsector:parse (parsector:string-of "hello")
                  (make-string-input-stream "hello"))
 ;; => "hello"
+
+(parsector:parse (parsector:string-of "world") "hello world" :start 6)
+;; => "world", 11
 
 (handler-case
     (parsector:parse (parsector:char-of #\a) (make-string-input-stream "z"))
@@ -133,6 +138,8 @@ Macro for sequencing parsers with named bindings. Each binding runs a parser and
  "a7")
 ;; => (#\a 7)
 #+END_SRC
+
+The first binding's parser is built once, when ~let!~ is evaluated. The later binding forms and the body are evaluated each time the parser runs, so a combinator called there (~(parsector:collect ...)~, ~(parsector:char-of ...)~) rebuilds its parser on every run. In grammars that run often, build such parsers once in a variable or with ~defparser~ and refer to them by name. A body of just ~(parsector:ok form)~ returns the value of /form/ directly without building a parser.
 
 ** ~handle~
 
@@ -699,7 +706,7 @@ Return parsers that report the current stream position without consuming input.
 
 ** ~get-input~
 
-Returns the underlying stream object. Useful for advanced stream manipulation.
+Returns the underlying stream object. Useful for advanced stream manipulation. When ~parse~ was given a string, this is a new string stream over the rest of the input.
 
 #+BEGIN_SRC common-lisp
 (parse-string
@@ -907,17 +914,37 @@ When ~parse~ encounters a failure, it signals a ~parser-error~ condition (a subt
 
 * Four-Track Failure Model
 
-Understanding Parsector's four continuations is key to effective error recovery:
+A parser is a function of one argument, the parse stream. It returns three values: its result (on failure, what it expected), a status, and on failure a return trace. Understanding the four statuses is key to effective error recovery:
 
-| Continuation | Consumed Input? | Succeeded? | Description                        |
-|--------------+-----------------+------------+------------------------------------|
-| eok          | No              | Yes        | Empty success (e.g., ~ok~, ~eof~)  |
-| cok          | Yes             | Yes        | Consumed success (e.g., ~char-of~) |
-| efail        | No              | No         | Empty failure (recoverable)        |
-| cfail        | Yes             | No         | Consumed failure (hard error)      |
+| Status | Consumed Input? | Succeeded? | Description                        |
+|--------+-----------------+------------+------------------------------------|
+| eok    | No              | Yes        | Empty success (e.g., ~ok~, ~eof~)  |
+| cok    | Yes             | Yes        | Consumed success (e.g., ~char-of~) |
+| efail  | No              | No         | Empty failure (recoverable)        |
+| cfail  | Yes             | No         | Consumed failure (hard error)      |
 
 - ~or!~ only recovers from empty failures (efail). If a parser has consumed input before failing (cfail), the error propagates.
 - ~try!~ converts consumed failures to empty failures by rewinding the stream, enabling backtracking.
 - ~handle~ catches empty failures. ~handle-rewind~ catches both empty and consumed failures.
 
 This design means that once a parser commits to a branch (consumes input), alternatives are not tried unless explicitly wrapped with ~try!~. This gives better error messages: the parser reports what it expected at the point of failure rather than trying every possible alternative.
+
+* Continuation-Passing Parsers
+
+Earlier versions of Parsector passed each parser four continuations, one per status, instead of returning the status: ~(lambda (pstream eok cok efail cfail) ...)~. The behavior is the same, but returning the status makes far fewer function calls and closures, and is several times faster.
+
+Parsers written in that style still work through ~cps-parser~, and ~call-with-continuations~ runs any parser with four continuations. ~eok~ and ~cok~ take the parse stream and a value; ~efail~ and ~cfail~ take the parse stream, what was expected, and a return trace.
+
+#+BEGIN_SRC common-lisp
+(defparameter *old-style-digit*
+  (parsector:cps-parser
+   (lambda (pstream eok cok efail cfail)
+     (declare (ignore eok cfail))
+     (let ((c (peek-char nil (parsector::pstream-input-stream pstream) nil)))
+       (if (and c (digit-char-p c))
+           (parsector:call-with-continuations (parsector:any-char) pstream
+                                              cok cok efail efail)
+           (funcall efail pstream "a digit" '()))))))
+
+(parse-string (parsector:collect *old-style-digit*) "42x") ;; => (#\4 #\2)
+#+END_SRC

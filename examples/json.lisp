@@ -56,7 +56,7 @@
            (funcall (token-parser-reserved *token-parser*) "null")))
 
 ;; Forward declaration to satisfy compiler for mutually recursive functions.
-(declaim (ftype function json-object json-array value))
+(declaim (ftype (function () (values t &optional)) json-object json-array value))
 
 (defparser json-object ()
   (let! ((_l-brace *l-brace*)

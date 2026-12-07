@@ -85,6 +85,8 @@
            #:a-float
 
            #:defparser
+           #:cps-parser
+           #:call-with-continuations
 
            #:parse
 
@@ -260,10 +262,21 @@
   (declare (type status status))
   (logior status +cok+))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun parser-call-form (form)
+    "Return a form that calls the parser FORM evaluates to. A parser named by
+a constant symbol is looked up at run time, so that the compiler does not check
+the call against a forward FTYPE declaration of that name."
+    (if (and (consp form)
+             (member (first form) '(quote function))
+             (symbolp (second form)))
+        `(fdefinition ',(second form))
+        form)))
+
 (defmacro with-parse ((value status &optional (trace (gensym "TRACE")))
                       (parser pstream) &body body)
   "Run PARSER on PSTREAM and evaluate BODY with its three results bound."
-  `(multiple-value-bind (,value ,status ,trace) (funcall ,parser ,pstream)
+  `(multiple-value-bind (,value ,status ,trace) (funcall ,(parser-call-form parser) ,pstream)
      (declare (type status ,status)
               (ignorable ,value ,trace))
      ,@body))
@@ -401,7 +414,9 @@ This function forms the basis of stringing multiple parsers together."
                        (let ((status (gensym "STATUS"))
                              (trace (gensym "TRACE")))
                          `(multiple-value-bind (,name ,status ,trace)
-                              (funcall ,(if (eq binding (first bindings)) first parser-form)
+                              (funcall ,(if (eq binding (first bindings))
+                                            first
+                                            (parser-call-form parser-form))
                                        ,pstream)
                             (declare (type status ,status))
                             (unless (succeededp ,status)
@@ -1368,14 +1383,53 @@ Prints when the parser starts and whether it succeeds or fails."
 
 (defmacro defparser (name () &body (form))
   "Define a parser as a function. It can then be referenced as a function designator."
-  `(let ((parser ,form))
-     (defun ,name (pstream)
+  `(progn
+     (declaim (ftype (function (parse-stream) (values t status list &optional)) ,name))
+     (let ((parser ,form))
+       (defun ,name (pstream)
        (let ((line (pstream-line pstream))
              (column (pstream-column pstream)))
          (with-parse (value status trace) (parser pstream)
            (if (succeededp status)
                (values value status trace)
-               (values value status (cons (list ',name line column) trace))))))))
+               (values value status (cons (list ',name line column) trace)))))))))
+
+
+;; Continuation-passing parsers
+
+(defun cps-parser (function)
+  "Return a parser that runs FUNCTION, a parser written in parsector's earlier
+continuation-passing style. FUNCTION is called with the parse stream and four
+continuations: EOK and COK take the stream and a value (success without and
+with consuming input), and EFAIL and CFAIL take the stream, what was expected,
+and a return trace (failure without and with consuming input). FUNCTION must
+return what the continuation it calls returns."
+  (check-type function function-designator)
+  (flet ((success (status)
+           (lambda (pstream value)
+             (declare (ignore pstream))
+             (values value status nil)))
+         (failure (status)
+           (lambda (pstream expected trace)
+             (declare (ignore pstream))
+             (values expected status trace))))
+    (let ((eok (success +eok+))
+          (cok (success +cok+))
+          (efail (failure +efail+))
+          (cfail (failure +cfail+)))
+      (lambda (pstream)
+        (funcall function pstream eok cok efail cfail)))))
+
+(defun call-with-continuations (parser pstream eok cok efail cfail)
+  "Run PARSER on PSTREAM and return what the continuation for its outcome
+returns. EOK and COK are called with the stream and the value; EFAIL and CFAIL
+with the stream, what was expected, and the return trace. This lets code
+written in the earlier continuation-passing style run any parser."
+  (with-parse (value status trace) (parser pstream)
+    (cond ((= status +eok+) (funcall eok pstream value))
+          ((= status +cok+) (funcall cok pstream value))
+          ((= status +efail+) (funcall efail pstream value trace))
+          (t (funcall cfail pstream value trace)))))
 
 
 ;;; ============================================================
