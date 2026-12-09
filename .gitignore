@@ -1,7 +1,8 @@
-CLAUDE.md
-
-*.FASL
+# Lisp build artifacts
 *.fasl
+*.FASL
+*.fas
+*.lib
 *.lisp-temp
 *.dfsl
 *.pfsl
@@ -17,3 +18,14 @@ CLAUDE.md
 *.sx32fsl
 *.wx64fsl
 *.wx32fsl
+
+# ASDF output cache
+.cache/
+
+# Native objects and saved images
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.core
