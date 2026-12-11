@@ -12,7 +12,7 @@
   :description "Parser combinator library"
   :author ("Samuel Hunter" "Brian O'Reilly <fade@deepsky.com>")
   :license "BSD 3-Clause"
-  :version "0.1.0"
+  :version "0.2.0"
 
   :homepage "https://github.com/fade/parsector"
   :source-control (:git "https://github.com/fade/parsector.git")

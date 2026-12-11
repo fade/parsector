@@ -662,6 +662,53 @@
          (r2 p2))
     (ok (concatenate 'string r1 r2))))
 
+;; Running parsers on strings
+
+(t:define-test parse-string-input
+  (t:is equal "hello" (parse (string-of "hello") "hello world"))
+  (t:is = 5 (nth-value 1 (parse (string-of "hello") "hello world")))
+  (t:is equal "world" (parse (string-of "world") "hello world" :start 6))
+  (t:is = 11 (nth-value 1 (parse (string-of "world") "hello world" :start 6)))
+  (t:is equal '(#\a #\b) (parse (collect (char-in "ab")) "abab" :end 2))
+  (t:is equal "x" (parse (string-of "x") (make-array 1 :element-type 'character
+                                                        :initial-element #\x
+                                                        :adjustable t)))
+  (let ((err (nth-value 1 (ignore-errors (parse (progn! (char-of #\a) (char-of #\newline)
+                                                          (char-of #\b))
+                                                  "a
+c")))))
+    (t:true (typep err 'parser-error))
+    (t:is = 2 (parser-error-line err))
+    (t:is = 0 (parser-error-column err)))
+  (t:fail (parse (string-of "abc") "abcdef" :end 2) 'parser-error))
+
+;; Continuation-passing parsers
+
+(t:define-test cps-parser
+  (let ((digit (cps-parser
+                (lambda (pstream eok cok efail cfail)
+                  (declare (ignore eok cfail))
+                  (call-with-continuations (char-if #'digit-char-p) pstream
+                                           (lambda (pstream value)
+                                             (funcall cok pstream value))
+                                           (lambda (pstream value)
+                                             (funcall cok pstream value))
+                                           (lambda (pstream expected trace)
+                                             (funcall efail pstream expected trace))
+                                           (lambda (pstream expected trace)
+                                             (funcall efail pstream expected trace)))))))
+    (t:is equal '(#\1 #\2) (parse-string (collect digit) "12x"))
+    (t:is eq :none (parse-string (or! digit (ok :none)) "x"))
+    (t:is equal "ab" (parse-string (cps-parser (lambda (pstream eok cok efail cfail)
+                                                (declare (ignore eok efail cfail))
+                                                (funcall cok pstream "ab")))
+                                   ""))
+    (t:true (typep (capture-parse-error (cps-parser (lambda (pstream eok cok efail cfail)
+                                                     (declare (ignore eok cok efail))
+                                                     (funcall cfail pstream "nothing" '())))
+                                        "")
+                   'parser-error))))
+
 (t:define-test monoid-properties
   :depends-on (ok collect-into-string string-of)
   (let ((as (collect-into-string (char-of #\a)))

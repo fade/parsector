@@ -142,12 +142,50 @@ The [M3U example](./examples/m3u.lisp) demonstrates a more complex parser for th
 
 ## Concepts
 
-Parsers are given four "tracks" of continuations: success/failure with consumed input, and "empty" success/failure (that is, without consumed output).
+A parser is a function of one argument, the parse stream.
+It returns three values: its result (or, on failure, what it expected), a status, and on failure a return trace.
+The status tells four outcomes apart: success or failure, each with consumed input or "empty" (without consumed input).
 Most combinators that handle failures, only handle empty failures. The two exceptions are `handle-rewind` and `try!`, which saves the input stream's position and rewinds to an "empty" state before handling the failure.
-A consumed success only matters to retrack all future empty continuations to consumed continuations (so a consumed success followed by an empty failure counts as a consumed failure).
+A consumed success only matters to turn the outcomes of the parsers after it into consumed outcomes (so a consumed success followed by an empty failure counts as a consumed failure).
 
 This model is used by Haskell's [parsec](https://hackage.haskell.org/package/parsec) and [megaparsec](https://github.com/mrkkrp/megaparsec) libraries.
 I tried to use a simple ok/fail model, but after writing the example JSON and Tiny C files, found that this model works best.
+
+Earlier versions passed each parser four continuations, one per outcome.
+Returning the outcome instead behaves the same, but makes far fewer function calls and closures: the JSON example decodes several times faster from a string stream.
+
+A parser written by hand in the earlier continuation style, as a lambda
+taking `(pstream eok cok efail cfail)`, now fails at run time with an
+argument-count error unless wrapped in `cps-parser`. Wrapping it restores
+the old contract.
+Parsers written in the continuation style still work through `cps-parser`, and `call-with-continuations` runs any parser that way.
+
+### Build parsers once
+
+Combinators such as `char-of`, `collect` and `let!` build a new parser each time they are called.
+The binding forms of `let!` after the first, and its body, are evaluated every time the parser runs, so a combinator called there rebuilds its parser on every run.
+In a grammar that runs often this can cost far more than the parsing itself.
+Build parsers that don't depend on earlier results once, in a variable or with `defparser`, and refer to them from `let!`:
+
+```lisp
+;; Rebuilds (collect (char-if #'alpha-char-p)) on every run:
+(let! ((_ (char-of #\@))
+       (name (collect (char-if #'alpha-char-p))))
+  (ok (coerce name 'string)))
+
+;; Builds it once:
+(defparameter *name* (collect (char-if #'alpha-char-p)))
+(let! ((_ (char-of #\@))
+       (name *name*))
+  (ok (coerce name 'string)))
+```
+
+A body of just `(ok form)` returns *form*'s value directly, without building a parser.
+
+### Parsing strings
+
+`parse` also accepts a string, which it reads directly instead of through a stream.
+This is faster than `with-input-from-string`, takes `:start` and `:end`, and returns the index where parsing stopped as a second value.
 
 ## API
 
@@ -275,9 +313,21 @@ Consume and return a natural number.
 
 Define a parser as a function. It can then be referenced as a function designator.
 
-### [Function] **parse** *parser stream* => *object*
+### [Function] **cps-parser** *function* => *parser*
 
-Run a parser through a given stream and raise any failures as a `parser-error`.
+Return a parser that runs *function*, a parser written in the earlier continuation-passing style: `(lambda (pstream eok cok efail cfail) ...)`.
+*eok* and *cok* take the parse stream and a value (success without and with consumed input); *efail* and *cfail* take the parse stream, what was expected, and a return trace.
+*function* must return what the continuation it calls returns.
+
+### [Function] **call-with-continuations** *parser pstream eok cok efail cfail* => *object*
+
+Run *parser* on *pstream* and return what the continuation for its outcome returns, with the same arguments as for `cps-parser`.
+Code written in the continuation style uses this to run other parsers.
+
+### [Function] **parse** *parser input &key start end* => *object*, *end*
+
+Run a parser through a given stream or string and raise any failures as a `parser-error`.
+A string is read directly, from *start* to *end*, which is faster than a string stream; the index where parsing stopped is then returned as a second value.
 
 ### [Condition] **parser-error** *(stream-error)*
 
