@@ -152,7 +152,12 @@ This model is used by Haskell's [parsec](https://hackage.haskell.org/package/par
 I tried to use a simple ok/fail model, but after writing the example JSON and Tiny C files, found that this model works best.
 
 Earlier versions passed each parser four continuations, one per outcome.
-Returning the outcome instead behaves the same, but makes far fewer function calls and closures: the JSON example decodes about five times faster from a string stream.
+Returning the outcome instead behaves the same, but makes far fewer function calls and closures: the JSON example decodes several times faster from a string stream.
+
+A parser written by hand in the earlier continuation style, as a lambda
+taking `(pstream eok cok efail cfail)`, now fails at run time with an
+argument-count error unless wrapped in `cps-parser`. Wrapping it restores
+the old contract.
 Parsers written in the continuation style still work through `cps-parser`, and `call-with-continuations` runs any parser that way.
 
 ### Build parsers once

@@ -14,6 +14,7 @@
                 #:string-designator)
   (:export #:parser-error
            #:parser-error-line
+           #:parser-error-position
            #:parser-error-column
            #:parser-error-expected
            #:parser-error-return-trace
@@ -167,14 +168,17 @@
                          (:conc-name pstream-)
                          (:copier nil)
                          (:predicate nil))
-  (stream nil :read-only t)
+  (stream nil)
   ;; When parsing a string, STRING is read directly from INDEX to END
   ;; instead of going through a stream.
   (string nil :type (or null simple-string) :read-only t)
   (index 0 :type fixnum)
   (end 0 :type fixnum :read-only t)
   (line 1)
-  (column 0))
+  (column 0)
+  ;; The one stream a string parse hands out, created on first
+  ;; request and kept so it shares the parse's cursor.
+  (input-stream-slot nil :type (or null stream)))
 
 (defun save (pstream)
   "Return the position, line, and column of PSTREAM."
@@ -1441,6 +1445,8 @@ written in the earlier continuation-passing style run any parser."
          :documentation "The (1-based) line number at which the parser failed")
    (column :initarg :column :reader parser-error-column :type integer
            :documentation "The (0-based) column number at which the parser failed")
+   (position :initarg :position :reader parser-error-position
+             :documentation "The position at which the parser failed: the string index on a string parse, the file-position on a stream parse")
    (expected :initarg :expected :reader parser-error-expected
              :documentation "An object describing what the parser expected to read")
    (return-trace :initarg :return-trace :reader parser-error-return-trace
@@ -1460,24 +1466,38 @@ written in the earlier continuation-passing style run any parser."
     "If a parser fails to read text, it signals a parser-error, containing a stream,
 its expected value, and a return trace of parsers."))
 
+(defun pstream-position (pstream)
+  "The parse's position: the string index on a string parse, the
+file-position on a stream parse. The same position get-position
+answers, filled from the parse's own cursor."
+  (if (pstream-string pstream)
+      (pstream-index pstream)
+      (ignore-errors (file-position (pstream-stream pstream)))))
+
 (defun pstream-input-stream (pstream)
-  "Return PSTREAM's stream, or a stream over the rest of its string."
-  (or (pstream-stream pstream)
-      (make-string-input-stream (pstream-string pstream)
-                                (pstream-index pstream)
-                                (pstream-end pstream))))
+  "Return PSTREAM's stream. On a string parse, at most one stream
+is created per parse, on first request, positioned at the parse's
+current index and spanning to END; it is kept on the pstream so
+reading from it and advancing the parse share the same cursor."
+  (or (pstream-input-stream-slot pstream)
+      (pstream-stream pstream)
+      (let ((stream (make-string-input-stream (pstream-string pstream)
+                                              (pstream-index pstream)
+                                              (pstream-end pstream))))
+        (setf (pstream-input-stream-slot pstream) stream)
+        stream)))
 
 (defun signal-failure (pstream expected return-trace)
   "Signal an error depending on the given fail."
-  (with-accessors ((stream pstream-input-stream)
-                   (line pstream-line)
+  (with-accessors ((line pstream-line)
                    (column pstream-column)) pstream
     (error 'parser-error
-           :stream stream
+           :stream (pstream-input-stream pstream)
            :line line
            :column column
            :expected expected
-           :return-trace return-trace)))
+           :return-trace return-trace
+           :position (pstream-position pstream))))
 
 (defun parse (parser stream &key (start 0) end)
   "Run a parser through a given stream and raise any failures as a PARSER-ERROR.
@@ -1487,14 +1507,22 @@ returned as a second value."
   (check-type parser function-designator)
   (check-type stream (or stream string))
   (if (streamp stream)
-      (let ((pstream (parse-stream stream)))
-        (with-parse (value status trace) (parser pstream)
-          (if (succeededp status)
-              value
-              (signal-failure pstream value trace))))
+      (progn
+        (when (or (/= start 0) end)
+          (error "~S does not accept :start or :end with a stream" 'parse))
+        (let ((pstream (parse-stream stream)))
+          (with-parse (value status trace) (parser pstream)
+            (if (succeededp status)
+                value
+                (signal-failure pstream value trace)))))
       (let* ((string (coerce stream 'simple-string))
-             (pstream (string-parse-stream string start (or end (length string)))))
-        (with-parse (value status trace) (parser pstream)
-          (if (succeededp status)
-              (values value (pstream-index pstream))
-              (signal-failure pstream value trace))))))
+             (end (or end (length string))))
+        (unless (and (integerp start) (>= start 0) (<= start (length string)))
+          (error ":START ~S is not within the string (0..~D)" start (length string)))
+        (unless (and (integerp end) (>= end start) (<= end (length string)))
+          (error ":END ~S is not a valid end for a string of length ~D (START ~D)" end (length string) start))
+        (let ((pstream (string-parse-stream string start end)))
+          (with-parse (value status trace) (parser pstream)
+            (if (succeededp status)
+                (values value (pstream-index pstream))
+                (signal-failure pstream value trace)))))))
